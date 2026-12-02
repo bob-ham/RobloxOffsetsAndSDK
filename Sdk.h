@@ -21,7 +21,9 @@
 
 #include <string_view>
 #include <cstdint>
+#include <atomic>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <memory>
 
@@ -553,6 +555,21 @@ inline MemoryT* GetMemory() {
 // Kept it as a macro since i was getting weird issues using smart pointers
 #define Memory GetMemory()
 
+// Structs to help.
+struct ViewMatrix {
+    float m[4][4];
+};
+struct Vector3 {
+    float x, y, z;
+};
+struct Vector2 {
+    float x, y;
+};
+struct Matrix3x3 {
+    float m00, m01, m02;
+    float m10, m11, m12;
+    float m20, m21, m22;
+};
 // Change from RBX::Instance to just Instance.
 class Instance {
 public:
@@ -692,6 +709,7 @@ inline void ModuleScript::RevertBytecode() {
 inline void ModuleScript::SpoofWith(std::uintptr_t Instance) {
     Memory->Write<std::uintptr_t>(this->Self + 0x8, Instance);
 }
+// ScriptContext class
 class ScriptContext final : public Instance {
 public:
     ScriptContext(const Instance& OtherInstance) : Instance(OtherInstance) {}
@@ -705,6 +723,7 @@ public:
         Memory->Write<bool>(this->GetScriptContext(DataModel).Self + Offsets::ScriptContext::RequireBypass, true);
     }
 };
+// TaskScheduler class
 class TaskScheduler final {
 public:
     std::uintptr_t Self = 0x0;
@@ -721,6 +740,17 @@ public:
     void WriteFPS(float val) {
         Memory->Write<float>(this->GetTaskScheduler().Self + Offsets::TaskScheduler::FPS, val);
     }
+};
+// VisualEngine class
+class VisualEngine final {
+public:
+    std::uintptr_t Self = 0x0;
+    
+    std::uintptr_t GetVisualEngine() {
+        return Memory->Read<std::uintptr_t>(Memory->GetModuleAddress() + Offsets::VisualEnginePointer);
+    }
+
+    ViewMatrix GetViewMatrix() { return Memory->Read<ViewMatrix>(this->GetVisualEngine() + Offsets::VisualEngine::ViewMatrix); }
 };
 
 // Get Globals
@@ -752,6 +782,7 @@ namespace Globals {
 
     inline Instance DataModel = Instance(0);
     inline Instance LocalPlayer = Instance(0);
+    inline VisualEngine VE = VisualEngine(0);
     inline ScriptContext SC = ScriptContext(0);
 
     inline ModuleScript EventConnection = ModuleScript(0);
@@ -759,6 +790,7 @@ namespace Globals {
 
     inline void Populate() {
         DataModel = GetDM();
+        VE.GetVisualEngine();
         SC.GetScriptContext(DataModel);
         // scripts
         EventConnection = GetEventConnection();
@@ -768,3 +800,90 @@ namespace Globals {
         LocalPlayer = Instance(Memory->Read<std::uintptr_t>(Players.Self + Offsets::DataModel::LocalPlayer));
     }
 } // namespace Globals
+
+// simple TPHandler i added for fun
+class TPHandler final {
+private:
+    Instance DataModel = Instance(0);
+    std::uint64_t GameID = 0x0;
+    bool IsInGame = false;
+public:
+    void StartTPHandler();
+    bool InGame();
+    std::uint64_t GetGameID();
+};
+// TPHandler decls
+inline bool TPHandler::InGame() {
+    if (!Memory->GetProcess()) return false;
+
+    this->DataModel = Globals::GetDM();
+    if (!this->DataModel.Valid()) return false;
+
+    // "LuaApp" is the main screen. "Ugc" is the DataModel in the game
+    if (this->DataModel.Name() == "LuaApp") return false;
+
+    this->GameID = Memory->Read<std::uint64_t>(this->DataModel.Self + Offsets::DataModel::GameId);
+    this->IsInGame = Memory->Read<bool>(this->DataModel.Self + Offsets::DataModel::GameLoaded);
+
+    // is true now
+    return true;
+}
+
+inline std::uint64_t TPHandler::GetGameID() { return this->GameID; }
+
+// GLobal Instance
+inline TPHandler TeleportHandler;
+
+inline std::function<bool(std::uint64_t)> OnGameChanged;
+inline std::atomic<bool> TPWatchReset{ false };
+
+inline void TPHandler::StartTPHandler() {
+    static std::atomic<bool> Started{ false };
+    bool Expected = false;
+    if (!Started.compare_exchange_strong(Expected, true)) return;
+
+    std::thread([] {
+        std::uintptr_t LastDataModel = 0x0;
+        std::uint64_t LastGameId = 0x0;
+        int SettleTicks = -1; // >= 0 while a new place is settling
+
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+            if (TPWatchReset.exchange(false)) {
+                LastDataModel = 0x0;
+                LastGameId = 0x0;
+                SettleTicks = -1;
+                continue;
+            }
+
+            if (!Memory->GetProcess()) continue;
+
+            Instance SnapshotOfDataModel = Globals::GetDM();
+            if (!SnapshotOfDataModel.Valid() || SnapshotOfDataModel.Name() == "LuaApp") {
+                SettleTicks = -1;
+                continue;
+            }
+
+            const std::uint64_t GameId = Memory->Read<std::uint64_t>(SnapshotOfDataModel.Self + Offsets::DataModel::GameId);
+            
+            if (LastDataModel == 0) {
+                LastDataModel = SnapshotOfDataModel.Self;
+                LastGameId = GameId;
+            }
+
+            if (SnapshotOfDataModel.Self != LastDataModel || (GameId != 0 && GameId != LastGameId)) {
+                LastDataModel = SnapshotOfDataModel.Self;
+                LastGameId = GameId;
+                SettleTicks = 6; // 3 seconds
+                // log if you want or not, but this means we have logged into a new game
+                continue;
+            }
+
+            if (SettleTicks < 0) continue;
+            if (SettleTicks > 0) --SettleTicks; continue;
+
+            if (OnGameChanged) OnGameChanged(GameId);
+        }
+    }).detach();
+}
